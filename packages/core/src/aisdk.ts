@@ -164,10 +164,13 @@ export const locationLayer = Layer.effect(
     const outbound = yield* FetchHttpClient.Fetch
     let sdkHooks: ((event: SDKEvent) => Effect.Effect<void> | void)[] = []
     let languageHooks: ((event: LanguageEvent) => Effect.Effect<void> | void)[] = []
-    const languages = new Map<string, LanguageEntry>()
-    // The current identity bearer token of each cached model that sends one.
-    const bearers = new Map<string, string>()
-    const sdks = new Map<string, SDK>()
+    const makeCache = () => ({
+      languages: new Map<string, LanguageEntry>(),
+      // The current identity bearer token of each cached model that sends one.
+      bearers: new Map<string, string>(),
+      sdks: new Map<string, SDK>(),
+    })
+    let cache = makeCache()
     const functionIDs = new WeakMap<object, number>()
     let nextFunctionID = 0
     const cacheKey = (input: unknown) =>
@@ -188,10 +191,12 @@ export const locationLayer = Layer.effect(
         const scope = yield* Scope.Scope
         let active = true
         update([...hooks(), callback])
+        cache = makeCache()
         const dispose = Effect.sync(() => {
           if (!active) return
           active = false
           update(hooks().filter((item) => item !== callback))
+          cache = makeCache()
         })
         yield* Scope.addFinalizer(scope, dispose)
         return { dispose }
@@ -212,6 +217,8 @@ export const locationLayer = Layer.effect(
     const runLanguage = (event: LanguageEvent) => run(languageHooks, event)
 
     const resolveLanguage = Effect.fn("AISDK.language")(function* (requested: RuntimeInfo) {
+      // A lookup in flight when hooks change can only populate its original cache.
+      const current = cache
       // An identity's token renews often. One model serves all of them, and its transport sends the latest.
       const authorization =
         requested.settings?.apiKey === IDENTITY_KEY
@@ -236,8 +243,8 @@ export const locationLayer = Layer.effect(
         body: model.body,
         limit: model.limit,
       })
-      if (authorization) bearers.set(key, authorization[1])
-      const existing = languages.get(key)
+      if (authorization) current.bearers.set(key, authorization[1])
+      const existing = current.languages.get(key)
       if (existing) return existing
       if (!Provider.isAISDK(model.package))
         return yield* new InitError({
@@ -248,7 +255,7 @@ export const locationLayer = Layer.effect(
       const packageName = Provider.packageName(model.package)
       const projected = mapBodyToProviderOptions(model, packageName)
       const tls = Provider.tls(model.settings ?? {})
-      const options = prepareOptions(model, packageName, projected, outbound, () => bearers.get(key))
+      const options = prepareOptions(model, packageName, projected, outbound, () => current.bearers.get(key))
       const sdkKey = cacheKey({
         providerID: model.providerID,
         canonical: model.canonical,
@@ -258,20 +265,20 @@ export const locationLayer = Layer.effect(
         body: model.body,
       })
       const sdk =
-        sdks.get(sdkKey) ??
+        current.sdks.get(sdkKey) ??
         (yield* runSDK({ model, package: packageName, options }).pipe(initError(model.providerID))).sdk
       if (!sdk)
         return yield* new InitError({
           providerID: model.providerID,
           cause: new Error("No AISDK provider plugin returned an SDK"),
         })
-      sdks.set(sdkKey, sdk)
+      current.sdks.set(sdkKey, sdk)
       const result = yield* runLanguage({ model, sdk, options }).pipe(initError(model.providerID))
       const language = yield* Effect.sync(() => result.language ?? sdk.languageModel(model.modelID ?? model.id)).pipe(
         initError(model.providerID),
       )
       const entry: LanguageEntry = { language, packageName, projected, tls }
-      languages.set(key, entry)
+      current.languages.set(key, entry)
       return entry
     })
 
